@@ -1,0 +1,371 @@
+"""Point-based metrics: contribution, serve & return, match statistics."""
+
+from __future__ import annotations
+
+import math
+import numpy as np
+
+from .common import _opponent, _partner, _pct, _pct_parts, _safe_float
+from .constants import FPS, NET_Y, PLAYER_TEAM, SHOT_ERRORS, TEAM_PLAYERS
+from .events import EventSeq, _clearance_after, judge_shot
+
+
+def compute_contribution(outcomes: list[dict], player: str) -> dict:
+    """How the points the player was on court for were won and lost.
+
+    Built on compute_rally_outcomes, so it always agrees with match_stats.
+
+    - positive: points won by the team where this player hit the team's last
+      ball (his own winner, or an opponent error on his ball)
+    - negative: points lost on this player's own error
+    - how_you_win / how_you_lose: breakdown of the team's points won / lost
+      (each sums to exactly 100)
+
+    Points whose call rests on a doubtful AI detection (``sure`` False) are
+    credited to nobody: they appear as ``uncertain_pct``.  The ``*_known``
+    breakdowns leave them out: shares of the points whose cause is known
+    (``points_won_known`` / ``points_lost_known``), also summing to 100, for
+    the views that do not show the uncertain points.
+    """
+    empty = {
+        "positive_pct": 0.0,
+        "negative_pct": 0.0,
+        "how_you_lose": {
+            "net_errors_pct": 0.0,
+            "wall_errors_pct": 0.0,
+            "partner_errors_pct": 0.0,
+            "opponent_winners_pct": 0.0,
+            "uncertain_pct": 0.0,
+        },
+        "how_you_win": {
+            "winners_pct": 0.0,
+            "partner_winners_pct": 0.0,
+            "opponent_errors_pct": 0.0,
+            "uncertain_pct": 0.0,
+        },
+        "how_you_lose_known": {
+            "net_errors_pct": 0.0,
+            "wall_errors_pct": 0.0,
+            "partner_errors_pct": 0.0,
+            "opponent_winners_pct": 0.0,
+        },
+        "how_you_win_known": {
+            "winners_pct": 0.0,
+            "partner_winners_pct": 0.0,
+            "opponent_errors_pct": 0.0,
+        },
+        "points_played": 0,
+        "points_won": 0,
+        "points_lost": 0,
+        "points_won_known": 0,
+        "points_lost_known": 0,
+        "uncertain_points": 0,
+    }
+    if not outcomes:
+        return empty
+
+    team = PLAYER_TEAM[player]
+    partner = _partner(player)
+    total = len(outcomes)
+    won = [o for o in outcomes if o["winning_team"] == team]
+    lost = [o for o in outcomes if o["winning_team"] != team]
+    won_sure = [o for o in won if o["sure"]]
+    lost_sure = [o for o in lost if o["sure"]]
+
+    # Points won: by a winner of ours (last hitter is us) or an opponent fault
+    my_winners = sum(1 for o in won_sure if o["end_kind"] == "winner" and o["last_hitter"] == player)
+    partner_winners = sum(1 for o in won_sure if o["end_kind"] == "winner" and o["last_hitter"] == partner)
+    opp_errors = len(won_sure) - my_winners - partner_winners
+    induced = sum(
+        1 for o in won_sure
+        if o["end_kind"] != "winner" and o["team_last_hitter"].get(team) == player
+    )
+
+    # Points lost: by a fault of ours (last hitter is us) or an opponent winner
+    my_net = sum(
+        1 for o in lost_sure
+        if o["last_hitter"] == player and o["end_kind"] in ("net", "own_side")
+    )
+    my_wall = sum(
+        1 for o in lost_sure
+        if o["last_hitter"] == player and o["end_kind"] in ("wall", "out")
+    )
+    partner_errors = sum(
+        1 for o in lost_sure if o["end_kind"] != "winner" and o["last_hitter"] == partner
+    )
+    opp_winners = len(lost_sure) - my_net - my_wall - partner_errors
+
+    lose = {"net_errors_pct": my_net, "wall_errors_pct": my_wall,
+            "partner_errors_pct": partner_errors, "opponent_winners_pct": opp_winners}
+    win = {"winners_pct": my_winners, "partner_winners_pct": partner_winners,
+           "opponent_errors_pct": opp_errors}
+
+    def shares(counts: dict[str, int]) -> dict[str, float]:
+        out = _pct_parts(counts, 1)
+        return {k: float(v) for k, v in out.items()}
+
+    return {
+        "positive_pct": _pct(my_winners + induced, total),
+        "negative_pct": _pct(my_net + my_wall, total),
+        "how_you_lose": shares({**lose, "uncertain_pct": len(lost) - len(lost_sure)}),
+        "how_you_win": shares({**win, "uncertain_pct": len(won) - len(won_sure)}),
+        "how_you_lose_known": shares(lose),
+        "how_you_win_known": shares(win),
+        "points_played": total,
+        "points_won": len(won),
+        "points_lost": len(lost),
+        "points_won_known": len(won_sure),
+        "points_lost_known": len(lost_sure),
+        "uncertain_points": total - len(won_sure) - len(lost_sure),
+    }
+
+
+def compute_serve_returns(
+    seq: EventSeq,
+    outcomes: list[dict],
+    second_serves: set[int],
+    player: str,
+) -> dict:
+    """Serve and return metrics for a player, on the match points.
+
+    Built on compute_rally_outcomes like match_stats, so the serve points of
+    the two partners add up to their team's serve points.  Every point starts
+    with a first serve; a 2nd-serve point means the first one was a fault the
+    pipeline did not record as a point.
+    """
+    empty = {
+        "serve": {
+            "total": 0,
+            "avg_speed_kmh": 0.0,
+            "max_speed_kmh": 0.0,
+            "winners_pct": 0.0,
+            "first_serve_pct": 0.0,
+            "second_serve_count": 0,
+            "faults_detected": 0,
+            "aiming": {"t_pct": 0, "body_pct": 0, "wall_pct": 0},
+        },
+        "returns": {
+            "total": 0,
+            "errors_pct": 0.0,
+            "types": {"flat_pct": 0, "short_lob_pct": 0, "long_lob_pct": 0},
+        },
+    }
+    if not outcomes:
+        return empty
+
+    team = PLAYER_TEAM[player]
+
+    # ---- SERVE stats ----
+    served = [o for o in outcomes if o["server"] == player]
+    serve_total = len(served)
+    serve_speeds: list[float] = []
+    serve_winners = 0
+    aim_t = aim_body = aim_wall = 0
+    second_serve_count = sum(1 for o in served if o["rally"] in second_serves)
+
+    for o in served:
+        # The point's own hits (its serve hit is recorded just before the
+        # rally start, see rallies._rally_spans)
+        mine = [k for k in o["hit_positions"] if seq.player[k] == player]
+        if not mine:
+            continue
+        _, hi = seq.span(o["start_frame"], o["end_frame"])
+
+        serve_pos = mine[0]  # first hit by the server = the serve
+        speed = _safe_float(seq.speed_out[serve_pos])
+        if speed > 0:
+            serve_speeds.append(speed)
+
+        # Service winner: the serve is the only shot and the server's team won
+        if o["sure"] and o["hitters"] == [player] and o["winning_team"] == team:
+            serve_winners += 1
+
+        # Serve aiming: first floor_bounce after the serve
+        for k in range(serve_pos + 1, min(hi, serve_pos + 10)):
+            if seq.event[k] == "floor_bounce":
+                bx = _safe_float(seq.x[k])
+                if 4.0 <= bx <= 6.0:
+                    aim_t += 1
+                elif bx < 1.0 or bx > 9.0:
+                    aim_wall += 1
+                else:
+                    aim_body += 1
+                break
+            if seq.event[k] == "player_hit":
+                break
+
+    serve_avg_speed = round(float(np.mean(serve_speeds)) * 3.6, 1) if serve_speeds else 0.0
+    serve_max_speed = round(float(np.max(serve_speeds)) * 3.6, 1) if serve_speeds else 0.0
+    aim_total = aim_t + aim_body + aim_wall
+
+    serve_data = {
+        "total": serve_total,
+        "avg_speed_kmh": serve_avg_speed,
+        "max_speed_kmh": serve_max_speed,
+        "winners_pct": _pct(serve_winners, serve_total),
+        # First serves in / first serves attempted (one per point served)
+        "first_serve_pct": _pct(serve_total - second_serve_count, serve_total),
+        "second_serve_count": second_serve_count,
+        "faults_detected": second_serve_count,
+        "aiming": {
+            "t_pct": _pct(aim_t, aim_total),
+            "body_pct": _pct(aim_body, aim_total),
+            "wall_pct": _pct(aim_wall, aim_total),
+        },
+    }
+
+    # ---- RETURN stats ----
+    # The return is the receiving team's first shot; it counts for the player
+    # only when he is the one who returned (not his partner's first ball).
+    team_players = TEAM_PLAYERS[team]
+    return_total = return_errors = 0
+    flat_returns = short_lob = long_lob = 0
+
+    for o in outcomes:
+        if o["serving_team"] != _opponent(team):
+            continue
+        ours = [k for k in o["hit_positions"] if seq.player[k] in team_players]
+        _, hi = seq.span(o["start_frame"], o["end_frame"])
+        if not ours or seq.player[ours[0]] != player:
+            continue
+        ret_pos = ours[0]
+        return_total += 1
+
+        # Lob = high ball over the net (clearance read on the net_crossing row);
+        # a height not measured gives no return type (it is not a flat return)
+        clearance = _clearance_after(seq, ret_pos)
+        if not math.isfinite(clearance):
+            pass
+        elif clearance > 2.0:
+            landed_y = None
+            for k in range(ret_pos + 1, min(hi, ret_pos + 10)):
+                if seq.event[k] == "floor_bounce":
+                    landed_y = _safe_float(seq.y[k])
+                    break
+                if seq.event[k] == "player_hit":
+                    break
+            if landed_y is not None and abs(landed_y - NET_Y) > 5.0:
+                long_lob += 1
+            else:
+                short_lob += 1
+        else:
+            flat_returns += 1
+
+        ret = judge_shot(seq, ret_pos, team, end_frame=o["end_frame"] + FPS)
+        if ret.sure and ret.kind in SHOT_ERRORS:
+            return_errors += 1
+
+    ret_total_types = flat_returns + short_lob + long_lob
+    return_data = {
+        "total": return_total,
+        "errors_pct": _pct(return_errors, return_total),
+        "types": {
+            "flat_pct": _pct(flat_returns, ret_total_types),
+            "short_lob_pct": _pct(short_lob, ret_total_types),
+            "long_lob_pct": _pct(long_lob, ret_total_types),
+        },
+    }
+
+    return {"serve": serve_data, "returns": return_data}
+
+
+def compute_match_stats(outcomes: list[dict], second_serves: set[int]) -> dict:
+    """Grand-Slam-style team-level match statistics (from compute_rally_outcomes)."""
+    if not outcomes:
+        return {}
+
+    results = []
+    for o in outcomes:
+        results.append({
+            "serving_team": o["serving_team"],
+            "winning_team": o["winning_team"],
+            "is_2nd_serve": o["rally"] in second_serves,
+            # Only shot of the point is the serve (ace if won, serve fault if
+            # lost) -- unless the AI may have missed the return
+            "is_ace": o["hitters"] == [o["server"]] and o["sure"],
+        })
+
+    total_points = len(results)
+    stats: dict = {}
+
+    for team in ["A", "B"]:
+        opp = _opponent(team)
+        points_won = sum(1 for r in results if r["winning_team"] == team)
+
+        serve_pts = [r for r in results if r["serving_team"] == team]
+        serve_won = sum(1 for r in serve_pts if r["winning_team"] == team)
+
+        ret_pts = [r for r in results if r["serving_team"] == opp]
+        ret_won = sum(1 for r in ret_pts if r["winning_team"] == team)
+
+        first_s = [r for r in serve_pts if not r["is_2nd_serve"]]
+        second_s = [r for r in serve_pts if r["is_2nd_serve"]]
+        first_s_won = sum(1 for r in first_s if r["winning_team"] == team)
+        second_s_won = sum(1 for r in second_s if r["winning_team"] == team)
+
+        first_r = [r for r in ret_pts if not r["is_2nd_serve"]]
+        second_r = [r for r in ret_pts if r["is_2nd_serve"]]
+        first_r_won = sum(1 for r in first_r if r["winning_team"] == team)
+        second_r_won = sum(1 for r in second_r if r["winning_team"] == team)
+
+        aces = sum(1 for r in serve_pts if r["is_ace"] and r["winning_team"] == team)
+        double_faults = sum(1 for r in second_s if r["is_ace"] and r["winning_team"] != team)
+
+        streak = max_streak = 0
+        for r in results:
+            if r["winning_team"] == team:
+                streak += 1
+                max_streak = max(max_streak, streak)
+            else:
+                streak = 0
+
+        svc_games = ret_games = 0
+        cur = None
+        for r in results:
+            if r["serving_team"] != cur:
+                cur = r["serving_team"]
+                if cur == team:
+                    svc_games += 1
+                else:
+                    ret_games += 1
+
+        def p(n: int, d: int) -> int:
+            return round(n / max(d, 1) * 100)
+
+        stats[team] = {
+            "points_won": points_won, "points_total": total_points,
+            "points_won_pct": p(points_won, total_points),
+            "serve_won": serve_won, "serve_total": len(serve_pts),
+            "serve_won_pct": p(serve_won, len(serve_pts)),
+            "return_won": ret_won, "return_total": len(ret_pts),
+            "return_won_pct": p(ret_won, len(ret_pts)),
+            "longest_streak": max_streak,
+            "aces": aces, "double_faults": double_faults,
+            "first_serve_won": first_s_won, "first_serve_total": len(first_s),
+            "first_serve_won_pct": p(first_s_won, len(first_s)),
+            "second_serve_won": second_s_won, "second_serve_total": len(second_s),
+            "second_serve_won_pct": p(second_s_won, len(second_s)),
+            "service_games": svc_games,
+            "first_return_won": first_r_won, "first_return_total": len(first_r),
+            "first_return_won_pct": p(first_r_won, len(first_r)),
+            "second_return_won": second_r_won, "second_return_total": len(second_r),
+            "second_return_won_pct": p(second_r_won, len(second_r)),
+            "return_games": ret_games,
+        }
+
+    return stats
+
+
+def compute_point_confidence(outcomes: list[dict]) -> dict:
+    """How many points rest on a doubtful AI detection, and why."""
+    reasons: dict[str, int] = {}
+    for o in outcomes:
+        if not o["sure"]:
+            reasons[o["doubt"]] = reasons.get(o["doubt"], 0) + 1
+    uncertain = sum(reasons.values())
+    return {
+        "points": len(outcomes),
+        "uncertain": uncertain,
+        "uncertain_pct": _pct(uncertain, len(outcomes)),
+        "reasons": dict(sorted(reasons.items(), key=lambda kv: (-kv[1], kv[0]))),
+    }
